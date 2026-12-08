@@ -5,6 +5,9 @@
   "description": "EVRA-MD WhatsApp Bot",
   "type": "module",
   "main": "index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "start": "node index.js"
   },
