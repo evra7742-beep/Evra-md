@@ -1,31 +1,34 @@
 
 import 'dotenv/config';
+
 import express from 'express';
 import makeWASocket, {
-  useMultiFileAuthState,
   DisconnectReason
 } from '@whiskeysockets/baileys';
+
 import pino from 'pino';
 import QRCode from 'qrcode';
 
-import fs from 'fs';
+import {
+  useSupabaseAuthState
+} from './lib/supabaseAuth.js';
 
 const app = express();
+
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
 const PAIR_KEY = process.env.PAIR_KEY;
 
-const AUTH_FOLDER = './auth_info';
+const logger = pino({ level: 'silent' });
 
 let sock;
 let qrImage = null;
 let connectionStatus = 'Starting';
 let pairingInProgress = false;
+let reconnectTimer = null;
 
-const logger = pino({ level: 'silent' });
-
-// Protect pairing and QR access with a private key.
+// Protect pairing and QR endpoints.
 function checkKey(req, res, next) {
   const key = req.headers['x-pair-key'];
 
@@ -38,7 +41,7 @@ function checkKey(req, res, next) {
   next();
 }
 
-// Home page
+// EVRA-MD homepage.
 app.get('/', (req, res) => {
   res.send(`
     <!DOCTYPE html>
@@ -46,15 +49,18 @@ app.get('/', (req, res) => {
     <head>
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <title>EVRA-MD</title>
+
       <style>
         body {
-          font-family: Arial;
+          font-family: Arial, sans-serif;
           background: #101820;
           color: white;
           text-align: center;
           padding: 25px;
         }
+
         input, button {
+          box-sizing: border-box;
           padding: 12px;
           margin: 8px;
           border-radius: 7px;
@@ -62,11 +68,13 @@ app.get('/', (req, res) => {
           width: 90%;
           max-width: 320px;
         }
+
         button {
           background: #16a085;
           color: white;
           font-weight: bold;
         }
+
         img {
           width: 250px;
           max-width: 90%;
@@ -74,6 +82,7 @@ app.get('/', (req, res) => {
           padding: 10px;
           border-radius: 10px;
         }
+
         .panel {
           background: #1d2b36;
           padding: 20px;
@@ -83,22 +92,39 @@ app.get('/', (req, res) => {
         }
       </style>
     </head>
+
     <body>
       <h1>EVRA-MD</h1>
-      <p>WhatsApp connection panel</p>
+      <p>WhatsApp Connection Panel</p>
 
       <div class="panel">
-        <input id="key" type="password" placeholder="Enter pairing key">
+        <input
+          id="key"
+          type="password"
+          placeholder="Enter pairing key"
+        >
 
         <h3>QR Code Connection</h3>
-        <button onclick="loadQR()">Show QR Code</button>
+
+        <button onclick="loadQR()">
+          Show QR Code
+        </button>
+
         <div id="qr">QR code will appear here.</div>
 
         <hr>
 
         <h3>Pairing Code Connection</h3>
-        <input id="phone" placeholder="Phone number with country code">
-        <button onclick="getPairCode()">Get Pairing Code</button>
+
+        <input
+          id="phone"
+          placeholder="Phone number with country code"
+        >
+
+        <button onclick="getPairCode()">
+          Get Pairing Code
+        </button>
+
         <h2 id="pairCode"></h2>
       </div>
 
@@ -111,33 +137,42 @@ app.get('/', (req, res) => {
         function headers() {
           return {
             'Content-Type': 'application/json',
-            'x-pair-key': document.getElementById('key').value
+            'x-pair-key':
+              document.getElementById('key').value
           };
         }
 
         async function loadQR() {
           const box = document.getElementById('qr');
+
           box.innerText = 'Loading QR code...';
 
           try {
             const response = await fetch('/api/qr', {
               headers: headers()
             });
+
             const data = await response.json();
 
-            if (!response.ok) throw new Error(data.error);
+            if (!response.ok) {
+              throw new Error(data.error);
+            }
 
             box.innerHTML = data.qr
-              ? '<img src="' + data.qr + '" alt="WhatsApp QR code">'
+              ? '<img src="' + data.qr + '" alt="WhatsApp QR">'
               : data.message;
+
           } catch (error) {
             box.innerText = error.message;
           }
         }
 
         async function getPairCode() {
-          const phone = document.getElementById('phone').value;
-          const output = document.getElementById('pairCode');
+          const phone =
+            document.getElementById('phone').value;
+
+          const output =
+            document.getElementById('pairCode');
 
           output.innerText = 'Requesting code...';
 
@@ -150,9 +185,13 @@ app.get('/', (req, res) => {
 
             const data = await response.json();
 
-            if (!response.ok) throw new Error(data.error);
+            if (!response.ok) {
+              throw new Error(data.error);
+            }
 
-            output.innerText = data.code || data.message;
+            output.innerText =
+              data.code || data.message;
+
           } catch (error) {
             output.innerText = error.message;
           }
@@ -160,10 +199,14 @@ app.get('/', (req, res) => {
 
         async function checkStatus() {
           try {
-            const response = await fetch('/api/status');
+            const response =
+              await fetch('/api/status');
+
             const data = await response.json();
+
             document.getElementById('status').innerText =
               data.status;
+
           } catch {
             document.getElementById('status').innerText =
               'Unable to reach server';
@@ -178,12 +221,14 @@ app.get('/', (req, res) => {
   `);
 });
 
-// Connection status
+// Public connection status.
 app.get('/api/status', (req, res) => {
-  res.json({ status: connectionStatus });
+  res.json({
+    status: connectionStatus
+  });
 });
 
-// QR code endpoint
+// Protected QR endpoint.
 app.get('/api/qr', checkKey, (req, res) => {
   res.json({
     qr: qrImage,
@@ -193,10 +238,11 @@ app.get('/api/qr', checkKey, (req, res) => {
   });
 });
 
-// Pairing code endpoint
+// Protected pairing-code endpoint.
 app.post('/api/pair', checkKey, async (req, res) => {
   try {
-    const phone = String(req.body.phone || '').replace(/\D/g, '');
+    const phone = String(req.body.phone || '')
+      .replace(/\D/g, '');
 
     if (!/^\d{8,15}$/.test(phone)) {
       return res.status(400).json({
@@ -220,102 +266,154 @@ app.post('/api/pair', checkKey, async (req, res) => {
 
     const code = await sock.requestPairingCode(phone);
 
-    res.json({ code });
+    return res.json({ code });
+
   } catch (error) {
     console.error('Pairing error:', error.message);
-    res.status(500).json({
+
+    return res.status(500).json({
       error: 'Could not generate pairing code. Try again.'
     });
+
   } finally {
     pairingInProgress = false;
   }
 });
 
-// Start WhatsApp
+// Start WhatsApp bot.
 async function startBot() {
-  const { state, saveCreds } =
-    await useMultiFileAuthState(AUTH_FOLDER);
+  try {
+    connectionStatus = 'Starting';
 
-  sock = makeWASocket({
-    auth: state,
-    logger,
-    browser: ['EVRA-MD', 'Chrome', '1.0.0']
-  });
+    const { state, saveCreds } =
+      await useSupabaseAuthState();
 
-  sock.ev.on('creds.update', saveCreds);
+    sock = makeWASocket({
+      auth: state,
+      logger,
+      browser: ['EVRA-MD', 'Chrome', '1.0.0']
+    });
 
-  sock.ev.on('connection.update', async (update) => {
-    const { connection, lastDisconnect, qr } = update;
-
-    if (qr) {
-      try {
-        qrImage = await QRCode.toDataURL(qr);
-        connectionStatus = 'Scan the QR code';
-        console.log('New WhatsApp QR code generated.');
-      } catch (error) {
-        console.error('QR error:', error.message);
-      }
-    }
-
-    if (connection === 'connecting') {
-      connectionStatus = 'Connecting';
-    }
-
-    if (connection === 'open') {
-      connectionStatus = 'Connected';
-      qrImage = null;
-      console.log('EVRA-MD connected to WhatsApp!');
-    }
-
-    if (connection === 'close') {
-      connectionStatus = 'Disconnected';
-      qrImage = null;
-
-      const statusCode =
-        lastDisconnect?.error?.output?.statusCode;
-
-      if (statusCode !== DisconnectReason.loggedOut) {
-        console.log('Connection closed. Reconnecting...');
-        setTimeout(startBot, 5000);
-      } else {
-        console.log(
-          'WhatsApp logged out. Remove the old session before reconnecting.'
+    sock.ev.on('creds.update', () => {
+      saveCreds().catch(error => {
+        console.error(
+          'Could not save WhatsApp credentials:',
+          error.message
         );
+      });
+    });
+
+    sock.ev.on('connection.update', async (update) => {
+      const {
+        connection,
+        lastDisconnect,
+        qr
+      } = update;
+
+      if (qr) {
+        try {
+          qrImage = await QRCode.toDataURL(qr);
+          connectionStatus = 'Scan the QR code';
+
+          console.log('New WhatsApp QR code generated.');
+
+        } catch (error) {
+          console.error('QR error:', error.message);
+        }
       }
-    }
-  });
 
-  // Simple test command
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
-
-    for (const message of messages) {
-      if (!message.message || message.key.fromMe) continue;
-
-      const jid = message.key.remoteJid;
-
-      if (!jid || jid === 'status@broadcast') continue;
-
-      const text =
-        message.message.conversation ||
-        message.message.extendedTextMessage?.text ||
-        '';
-
-      if (text.trim().toLowerCase() === '!ping') {
-        await sock.sendMessage(jid, {
-          text: 'Pong! EVRA-MD is online.'
-        });
+      if (connection === 'connecting') {
+        connectionStatus = 'Connecting';
       }
+
+      if (connection === 'open') {
+        connectionStatus = 'Connected';
+        qrImage = null;
+
+        console.log('EVRA-MD connected to WhatsApp!');
+      }
+
+      if (connection === 'close') {
+        connectionStatus = 'Disconnected';
+        qrImage = null;
+
+        const statusCode =
+          lastDisconnect?.error?.output?.statusCode;
+
+        if (statusCode === DisconnectReason.loggedOut) {
+          console.log(
+            'WhatsApp logged out. A new pairing is required.'
+          );
+
+          return;
+        }
+
+        if (!reconnectTimer) {
+          console.log('Reconnecting in 5 seconds...');
+
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+
+            startBot().catch(error => {
+              console.error(
+                'Reconnection failed:',
+                error.message
+              );
+            });
+          }, 5000);
+        }
+      }
+    });
+
+    // Receive WhatsApp messages.
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify') return;
+
+      for (const message of messages) {
+        if (!message.message || message.key.fromMe) {
+          continue;
+        }
+
+        const jid = message.key.remoteJid;
+
+        if (!jid || jid === 'status@broadcast') {
+          continue;
+        }
+
+        const text =
+          message.message.conversation ||
+          message.message.extendedTextMessage?.text ||
+          '';
+
+        if (text.trim().toLowerCase() === '!ping') {
+          await sock.sendMessage(jid, {
+            text: 'Pong! EVRA-MD is online.'
+          });
+        }
+      }
+    });
+
+  } catch (error) {
+    connectionStatus = 'Error';
+
+    console.error('Bot startup failed:', error);
+
+    if (!reconnectTimer) {
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+
+        startBot().catch(console.error);
+      }, 10000);
     }
-  });
+  }
 }
 
-// Start web server
+// Start HTTP server.
 app.listen(PORT, () => {
-  console.log('EVRA-MD server running on port ' + PORT);
+  console.log(
+    `EVRA-MD server running on port ${PORT}`
+  );
 });
 
-// Start bot
-startBot().catch((error) => {
-  console.error('Bot startup failed:', error);
-});
+// Start WhatsApp connection.
+startBot().catch(console.error);
